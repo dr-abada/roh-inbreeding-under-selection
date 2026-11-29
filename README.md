@@ -49,6 +49,8 @@ F_ROH show this loss directly. They can be used to manage it while selection goe
   F_ROH is 0.90 with F_sim and 0.57 with F_ped. Animals with the same pedigree inbreeding differ in
   realised homozygosity because of Mendelian sampling.
 
+![Genomic vs pedigree inbreeding](results/Froh_vs_Fped.png)
+
 ![F_ROH by ROH length class](results/Froh_by_length_class.png)
 
 - **Most of the new inbreeding comes from long ROH.** ROH longer than 4 Mb account for 85% of the
