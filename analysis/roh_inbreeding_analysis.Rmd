@@ -1,0 +1,272 @@
+---
+title: "Runs of homozygosity and inbreeding under selection"
+author: "Ali ABADA"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r packages}
+library(detectRUNS)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# Paths are relative to this file (knit from analysis/)
+pathSource  <- "../R/"
+pathFile    <- "../data/"
+pathResults <- "../results/"
+dir.create(pathResults, showWarnings = FALSE)
+
+source(paste0(pathSource, "functions.R"))   # pedigree tools: A matrix, generations
+
+# White-background theme for all figures
+theme_set(theme_bw(base_size = 13) +
+            theme(plot.background = element_rect(fill = "white", colour = NA),
+                  panel.grid.minor = element_blank(),
+                  plot.title = element_text(face = "bold"),
+                  legend.position = "right"))
+okabe <- c("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00")
+```
+
+## Data
+
+A population was simulated with MoBPS: 12 generations of 500 animals, selected on phenotype
+(25 sires and 125 dams per generation) for one additive trait with 800 QTL (h² = 0.35).
+Generations 9–12 (2,000 animals) are genotyped for 20,800 SNPs on 4 chromosomes of 200 Mb
+(2 Morgans each, so about 1 cM per Mb and one SNP every 38 kb).
+
+```{r data}
+pedigree <- read.table(paste0(pathFile, "Ped.txt"), header = TRUE)
+colnames(pedigree) <- c("animal_ID", "sire_ID", "dam_ID")
+pedigree$generation <- determine_generation(pedigree)
+
+Perf_F <- read.table(paste0(pathFile, "Perf_F.txt"), header = TRUE)
+colnames(Perf_F) <- c("Perf", "TBV", "EBV", "F_sim", "animal_ID")
+
+map <- read.table(paste0(pathFile, "population.map"),
+                  col.names = c("chrom", "snp", "morgan", "bp"))
+qtl <- read.table(paste0(pathFile, "QTLEffects.txt"), header = TRUE)
+
+# Length of the genome covered by SNPs, used as the denominator of F_ROH
+genome_bp <- map %>% group_by(chrom) %>% summarise(len = max(bp) - min(bp)) %>%
+  pull(len) %>% sum()
+genome_bp
+```
+
+## 1. Detecting runs of homozygosity
+
+ROH are detected with the consecutive-runs method (`detectRUNS`). A minimum of 30 SNPs and 1 Mb
+is used, which corresponds to about 1 cM here. One heterozygous SNP is tolerated per run, to allow
+for genotyping errors in real data.
+
+```{r roh}
+runs <- consecutiveRUNS.run(
+  genotypeFile = paste0(pathFile, "population.ped"),
+  mapFile      = paste0(pathFile, "population.map"),
+  ROHet        = FALSE,
+  minSNP       = 30,
+  minLengthBps = 1e6,
+  maxOppRun    = 1,
+  maxMissRun   = 0
+)
+runs$id    <- as.integer(as.character(runs$id))
+runs$chrom <- as.integer(as.character(runs$chrom))
+runs$length_Mb <- runs$lengthBps / 1e6
+
+nrow(runs)
+summary(runs$length_Mb)
+```
+
+## 2. Three measures of inbreeding
+
+- **F_ped**: pedigree inbreeding, from the diagonal of the numerator relationship matrix A
+  (12 generations of pedigree).
+- **F_sim**: the inbreeding reported by the simulation software (MoBPS).
+- **F_ROH**: the proportion of the genome covered by ROH.
+
+```{r inbreeding}
+matA  <- matA_construction_fast(pedigree)
+F_ped <- data.frame(animal_ID = pedigree$animal_ID, F_ped = diag(matA) - 1,
+                    generation = pedigree$generation)
+
+F_roh <- runs %>% group_by(animal_ID = id) %>%
+  summarise(F_ROH = sum(lengthBps) / genome_bp, n_ROH = n())
+
+inb <- Perf_F %>% dplyr::select(animal_ID, F_sim) %>%
+  left_join(F_ped, by = "animal_ID") %>%
+  left_join(F_roh, by = "animal_ID") %>%
+  mutate(F_ROH = coalesce(F_ROH, 0), n_ROH = coalesce(n_ROH, 0L))
+
+# Correlations between the three measures
+cor_table <- round(cor(inb[, c("F_ped", "F_sim", "F_ROH")]), 3)
+knitr::kable(cor_table)
+
+# Mean of each measure by generation
+by_gen <- inb %>% group_by(generation) %>%
+  summarise(across(c(F_ped, F_sim, F_ROH), mean), n = n())
+write.csv(by_gen, paste0(pathResults, "inbreeding_by_generation.csv"), row.names = FALSE)
+knitr::kable(by_gen, digits = 3)
+```
+
+```{r fig_measures, fig.width=7, fig.height=4}
+p1 <- by_gen %>%
+  pivot_longer(c(F_ped, F_sim, F_ROH), names_to = "measure", values_to = "F") %>%
+  mutate(measure = factor(measure, levels = c("F_ROH", "F_sim", "F_ped"),
+                          labels = c("Runs of homozygosity (F_ROH)", "Simulation (F_sim)", "Pedigree (F_ped)"))) %>%
+  ggplot(aes(generation, F, colour = measure)) +
+  geom_line(linewidth = 1) + geom_point(size = 2.5) +
+  scale_colour_manual(values = okabe[c(6, 1, 3)]) +
+  scale_y_continuous(limits = c(0, NA)) +
+  labs(x = "Generation", y = "Mean inbreeding coefficient", colour = NULL,
+       title = "Inbreeding under selection: three measures")
+ggsave(paste0(pathResults, "inbreeding_measures_by_generation.png"), p1, width = 7, height = 4, dpi = 200, bg = "white")
+p1
+```
+
+```{r fig_scatter, fig.width=6, fig.height=4.5}
+p2 <- ggplot(inb, aes(F_ped, F_ROH, colour = factor(generation))) +
+  geom_point(alpha = 0.5, size = 1.2) +
+  geom_smooth(aes(group = 1), method = "lm", se = FALSE, colour = "black", linewidth = 1) +
+  scale_colour_manual(values = okabe[1:4]) +
+  labs(x = "Pedigree inbreeding (F_ped)", y = "Genomic inbreeding (F_ROH)",
+       colour = "Generation",
+       title = paste0("Genomic vs pedigree inbreeding (r = ", round(cor(inb$F_ped, inb$F_ROH), 2), ")"))
+ggsave(paste0(pathResults, "Froh_vs_Fped.png"), p2, width = 6, height = 4.5, dpi = 200, bg = "white")
+p2
+```
+
+## 3. Recent vs ancient inbreeding: ROH length classes
+
+The expected length of a ROH inherited from a common ancestor g generations ago is about
+100 / (2g) cM. Here 1 cM ≈ 1 Mb, so long ROH (> 8 Mb) point to common ancestors within roughly the
+last 6 generations, which is the inbreeding created by selection in this scheme. Short ROH
+(1–4 Mb) reflect older shared ancestry.
+
+```{r classes}
+runs <- runs %>% left_join(F_ped[, c("animal_ID", "generation")], by = c("id" = "animal_ID")) %>%
+  mutate(class = cut(length_Mb, breaks = c(1, 2, 4, 8, 16, Inf),
+                     labels = c("1-2 Mb", "2-4 Mb", "4-8 Mb", "8-16 Mb", ">16 Mb"),
+                     include.lowest = TRUE))
+
+class_gen <- runs %>% group_by(generation, class) %>%
+  summarise(F_class = sum(lengthBps) / genome_bp / 500, .groups = "drop")  # 500 animals per generation
+write.csv(class_gen, paste0(pathResults, "Froh_by_length_class.csv"), row.names = FALSE)
+
+p3 <- ggplot(class_gen, aes(factor(generation), F_class, fill = class)) +
+  geom_col(width = 0.7, colour = "white") +
+  scale_fill_manual(values = c("#C6DBEF", "#9ECAE1", "#4292C6", "#2171B5", "#08306B")) +
+  labs(x = "Generation", y = "Mean F_ROH contributed by each class", fill = "ROH length",
+       title = "Genomic inbreeding by ROH length")
+ggsave(paste0(pathResults, "Froh_by_length_class.png"), p3, width = 7, height = 4, dpi = 200, bg = "white")
+p3
+```
+
+## 4. ROH islands and selection
+
+For each SNP, we compute the share of animals carrying it inside a ROH. Regions where this share
+is high (ROH islands) can point to selection. The 10 QTL with the largest effects are marked, to
+see whether islands form around them.
+
+```{r islands}
+# Index of the first and last SNP of each run, then a difference array:
+# +1 at the start of each run, -1 just after its end, cumulative sum = number of runs per SNP
+key   <- paste(map$chrom, map$bp)
+start <- match(paste(runs$chrom, runs$from), key)
+end   <- match(paste(runs$chrom, runs$to), key)
+stopifnot(!anyNA(start), !anyNA(end))
+d <- tabulate(start, nbins = nrow(map) + 1) - tabulate(end + 1, nbins = nrow(map) + 1)
+snp_count <- cumsum(d)[seq_len(nrow(map))]
+n_animals <- length(unique(Perf_F$animal_ID))
+map$roh_freq <- snp_count / n_animals
+
+# Top 10 QTL by absolute additive effect
+qtl$effect <- abs(qtl$Effect.BB)
+top_qtl <- qtl %>% arrange(desc(effect)) %>% slice(1:10) %>%
+  mutate(chrom = map$chrom[Overall.position], bp = map$bp[Overall.position])
+
+threshold <- quantile(map$roh_freq, 0.99)   # top 1% of SNPs
+islands <- map %>% filter(roh_freq >= threshold)
+write.csv(islands, paste0(pathResults, "roh_island_snps.csv"), row.names = FALSE)
+
+p4 <- ggplot(map, aes(bp / 1e6, roh_freq)) +
+  geom_vline(data = top_qtl, aes(xintercept = bp / 1e6), colour = "#D55E00", linewidth = 0.6) +
+  geom_line(colour = "#0072B2", linewidth = 0.4) +
+  geom_hline(yintercept = threshold, linetype = "dashed", colour = "grey30") +
+  facet_wrap(~ chrom, nrow = 1, labeller = labeller(chrom = function(x) paste("Chromosome", x))) +
+  labs(x = "Position (Mb)", y = "Share of animals in a ROH",
+       title = "ROH islands along the genome",
+       subtitle = "Blue: share of animals in a ROH at each SNP. Dashed line: top-1% threshold (ROH islands).\nOrange lines: the 10 largest QTL.")
+ggsave(paste0(pathResults, "roh_islands.png"), p4, width = 10, height = 3.5, dpi = 200, bg = "white")
+p4
+```
+
+```{r island_summary}
+# Merge neighbouring island SNPs (gap of less than 1 Mb) into regions,
+# and list the QTL that fall inside each region with their effect rank (1 = largest)
+qtl <- qtl %>% arrange(desc(effect)) %>%
+  mutate(rank = row_number(), chrom = map$chrom[Overall.position], bp = map$bp[Overall.position])
+
+island_regions <- islands %>% arrange(chrom, bp) %>% group_by(chrom) %>%
+  mutate(region = cumsum(c(1, diff(bp) > 1e6))) %>%
+  group_by(chrom, region) %>%
+  summarise(start_Mb = min(bp) / 1e6, end_Mb = max(bp) / 1e6,
+            max_share_in_ROH = max(roh_freq), n_snp = n(), .groups = "drop")
+
+island_regions$n_QTL <- NA; island_regions$best_QTL_rank <- NA; island_regions$best_QTL_rank_2Mb <- NA
+for (i in seq_len(nrow(island_regions))) {
+  on_chr <- qtl %>% filter(chrom == island_regions$chrom[i])
+  inside <- on_chr %>% filter(bp >= island_regions$start_Mb[i] * 1e6, bp <= island_regions$end_Mb[i] * 1e6)
+  near   <- on_chr %>% filter(bp >= island_regions$start_Mb[i] * 1e6 - 2e6, bp <= island_regions$end_Mb[i] * 1e6 + 2e6)
+  island_regions$n_QTL[i] <- nrow(inside)
+  island_regions$best_QTL_rank[i]     <- if (nrow(inside) > 0) min(inside$rank) else NA
+  island_regions$best_QTL_rank_2Mb[i] <- if (nrow(near) > 0) min(near$rank) else NA
+}
+write.csv(island_regions, paste0(pathResults, "roh_island_regions.csv"), row.names = FALSE)
+knitr::kable(island_regions, digits = 2)
+
+# Increase in F_ROH between the first and last genotyped generations, by length class
+gain <- class_gen %>% filter(generation %in% range(generation)) %>%
+  pivot_wider(names_from = generation, values_from = F_class) %>%
+  mutate(gain = .[[3]] - .[[2]])
+share_long <- sum(gain$gain[gain$class %in% c("4-8 Mb", "8-16 Mb", ">16 Mb")]) / sum(gain$gain)
+```
+
+## 5. Interpretation
+
+- **Inbreeding rises steadily under selection.** Between generations `r min(by_gen$generation)` and
+  `r max(by_gen$generation)`, mean F_ped goes from `r round(by_gen$F_ped[1], 3)` to
+  `r round(by_gen$F_ped[nrow(by_gen)], 3)` and mean F_ROH from `r round(by_gen$F_ROH[1], 3)` to
+  `r round(by_gen$F_ROH[nrow(by_gen)], 3)`. Both increase by a similar amount in three generations,
+  with only 25 sires used per generation.
+- **F_ROH is much higher than F_ped.** The pedigree counts only inbreeding that arose after its
+  founders, while ROH also capture homozygosity inherited from before them. The founders here come
+  from a small simulated population, so this older component is large.
+- **The genomic measures agree with each other better than with the pedigree.** The correlation is
+  `r cor_table["F_sim", "F_ROH"]` between F_sim and F_ROH, but `r cor_table["F_ped", "F_ROH"]`
+  between F_ped and F_ROH. Pedigree inbreeding is an expectation; animals with the same F_ped differ
+  in their realised homozygosity because of Mendelian sampling.
+- **Most of the new inbreeding comes from long ROH.** ROH longer than 4 Mb account for
+  `r round(100 * share_long)`% of the increase in F_ROH between generations
+  `r min(by_gen$generation)` and `r max(by_gen$generation)`. Long ROH come from recent common
+  ancestors, so this is the signature of inbreeding created by the selection itself.
+- **The ROH islands do not sit on the largest QTL.** `r nrow(island_regions)` regions pass the top-1%
+  threshold. None contains one of the 10 largest QTL: the best-ranked QTL inside an island is number
+  `r min(island_regions$best_QTL_rank, na.rm = TRUE)` out of `r nrow(qtl)`, and the best within 2 Mb
+  of an island is number `r min(island_regions$best_QTL_rank_2Mb, na.rm = TRUE)`. With hundreds of
+  QTL of small effect, selection is spread across the genome, and these islands are more likely
+  shaped by drift and founder haplotypes than by a selective sweep.
+- **Relevance for selection on a major gene.** The picture would differ for a trait controlled by
+  one major variant, such as the HOXB13 short-tail variant in sheep. Strong selection on that single
+  locus is expected to create a clear ROH island around it, so homozygosity around the target
+  region should be monitored alongside genome-wide inbreeding.
+
+```{r session}
+sessionInfo()
+```
